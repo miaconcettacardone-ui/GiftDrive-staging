@@ -911,6 +911,118 @@ function recordZellePayment(p) {
   return prev ? "Extra payment for " + code[0] + ", added as a new row" : "No matching form, so a new row was added" + (mail ? "" : " (no email in the memo, so no receipt)");
 }
 
+// ===== AUTOMATIC CARD PAYMENTS (Stripe) =====
+// Run setupStripeSync once from the editor. Every 5 minutes it asks Stripe for new
+// paid card donations, matches each one to its form (pledge code, then email, then
+// name + amount), marks it Received and sets Method to "Card (Stripe)". A payment
+// with no form gets its own row. Stripe already emails the card receipt, so the
+// Sheet never sends a second one. Every payment it reads is listed on "Stripe Log".
+// Needs a restricted Stripe key with "Checkout Sessions: Read", saved as the script
+// property STRIPE_SECRET_KEY (Project Settings > Script Properties). Never put it in this file.
+function setupStripeSync() {
+  stopStripeSync();
+  ScriptApp.newTrigger("checkStripePayments").timeBased().everyMinutes(5).create();
+  const n = checkStripePayments();
+  console.log("Stripe sync is on and checks every 5 minutes. New payments just now: " + n);
+}
+
+function stopStripeSync() {
+  ScriptApp.getProjectTriggers()
+    .filter((t) => t.getHandlerFunction() === "checkStripePayments")
+    .forEach((t) => ScriptApp.deleteTrigger(t));
+}
+
+function checkStripePayments() {
+  const props = PropertiesService.getScriptProperties();
+  const key = props.getProperty("STRIPE_SECRET_KEY");
+  if (!key) { console.log("No STRIPE_SECRET_KEY script property yet."); return 0; }
+  const done = new Set(JSON.parse(props.getProperty("STRIPE_DONE") || "[]"));
+  const since = Math.floor(Date.now() / 1000) - 30 * 24 * 3600;
+  const res = UrlFetchApp.fetch("https://api.stripe.com/v1/checkout/sessions?status=complete&limit=100&created[gte]=" + since, {
+    headers: { Authorization: "Bearer " + key }, muteHttpExceptions: true,
+  });
+  if (res.getResponseCode() !== 200) throw new Error("Stripe said " + res.getResponseCode() + ": " + res.getContentText().slice(0, 300));
+  // Oldest first, and only paid ones (bank payments show up once they clear).
+  const fresh = (JSON.parse(res.getContentText()).data || [])
+    .filter((x) => x.payment_status === "paid" && !done.has(x.id))
+    .sort((a, b) => a.created - b.created);
+  if (!fresh.length) return 0;
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const log = getTab({ name: "Stripe Log", cols: ["Checked", "Paid on", "Name", "Email", "Amount", "Pledge code", "OK to thank by name", "Result"] });
+    fresh.forEach((x) => {
+      const p = stripePayment(x);
+      let result;
+      try { result = recordCardPayment(p); } catch (err) { result = "ERROR: " + String(err && err.message || err); }
+      log.appendRow([new Date(), p.date, p.name, p.email, p.amount, p.code, p.thank, result].map(clean));
+      done.add(x.id);
+    });
+    props.setProperty("STRIPE_DONE", JSON.stringify([...done].slice(-800)));
+    CacheService.getScriptCache().remove(CACHE_KEY); // so Our Crew updates right away
+  } finally {
+    lock.releaseLock();
+  }
+  return fresh.length;
+}
+
+// The parts of a Stripe Checkout Session we use.
+function stripePayment(x) {
+  const cd = x.customer_details || {};
+  const ask = (x.custom_fields || []).find((f) => /thank/i.test((f.label && f.label.custom) || f.key || ""));
+  const said = ask ? String((ask.text && ask.text.value) || (ask.dropdown && ask.dropdown.value) || "") : "";
+  return {
+    amount: (x.amount_total || 0) / 100,
+    date: new Date(x.created * 1000),
+    name: String(cd.name || "").trim(),
+    email: String(cd.email || x.customer_email || "").trim(),
+    code: /^GD-[A-Z0-9]{4}$/i.test(x.client_reference_id || "") ? x.client_reference_id.toUpperCase() : "",
+    thank: /^\s*y/i.test(said) ? "Yes" : said ? "No" : "",
+  };
+}
+
+function recordCardPayment(p) {
+  const t = readTab(TABS.money.name);
+  const sheet = t.sheet || getTab(TABS.money);
+  const open = t.rows.map((r, i) => ({ r: r, row: i + 2 })).filter((x) => {
+    const st = String(t.get(x.r, "Status")).toLowerCase();
+    return st !== "received" && !isCancelled(st) && !t.get(x.r, "Received amount");
+  });
+  const norm = (v) => String(v || "").toLowerCase().replace(/[^a-z ]/g, "").replace(/\s+/g, " ").trim();
+  const newest = (list) => list.length ? list[list.length - 1] : null;
+  // A donor who covered the card fee pays a bit more than they pledged.
+  const sameAmount = (pledged) => [pledged, coverFeeDollars(pledged)].some((a) => Math.abs(a - p.amount) < 0.01);
+  let hit = null, how = "";
+  if (p.code) { hit = open.find((x) => String(t.get(x.r, "Pledge code")).toUpperCase() === p.code); how = "pledge code " + p.code; }
+  if (!hit && p.email) { hit = newest(open.filter((x) => String(t.get(x.r, "Email")).trim().toLowerCase() === p.email.toLowerCase())); how = "email"; }
+  if (!hit && p.name) {
+    const nm = norm(p.name).replace(/^(mr|mrs|ms|miss|dr) /, "");
+    hit = newest(open.filter((x) => norm(t.get(x.r, "First name") + " " + t.get(x.r, "Last name")) === nm
+      && sameAmount(Number(t.get(x.r, "Amount")) || 0)));
+    how = "name and amount";
+  }
+  if (hit) {
+    const set = (h, v) => sheet.getRange(hit.row, t.col(h) + 1).setValue(v);
+    set("Status", "Received");
+    set("Received amount", p.amount);
+    set("Received on", p.date);
+    set("Method", "Card (Stripe)");
+    if (!t.get(hit.r, "Receipt sent")) set("Receipt sent", "Stripe");
+    if (p.thank === "Yes") set("OK to thank by name", "Yes");
+    return "Matched by " + how + " (Money Pledges row " + hit.row + ")";
+  }
+  // No open form: add the payment so it still counts and can be thanked.
+  const parts = (p.name || "Unknown").replace(/^(mr|mrs|ms|miss|dr)\.?\s+/i, "").trim().split(/\s+/);
+  const row = [new Date(), parts[0], parts.length > 1 ? parts[parts.length - 1] : "", p.email, "", "", "",
+    p.amount, "Wherever needed most", "Card payment with no form", "Received",
+    newPledgeCode(sheet, p.code), p.amount, p.date, "Card (Stripe)", "", "Stripe", p.thank || "No"];
+  sheet.appendRow(row.map(clean));
+  return "No matching form, so a new row was added";
+}
+
+// What a donor pays to cover Stripe's 2.9% + 30c. Same math as the website.
+function coverFeeDollars(d) { return Math.ceil((Math.round(d * 100) + 30) / (1 - 0.029)) / 100; }
+
 // Payment links are only shown for well-known payment sites.
 function isTrustedPayLink(u) {
   return /^https:\/\/([a-z0-9-]+\.)*(zeffy\.com|paypal\.com|paypal\.me|venmo\.com|givebutter\.com|gofundme\.com|donorbox\.org|givelively\.org|square\.link|squareup\.com|stripe\.com)(\/|$)/i.test(String(u || ""));
