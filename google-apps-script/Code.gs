@@ -992,6 +992,11 @@ function recordCardPayment(p) {
   const newest = (list) => list.length ? list[list.length - 1] : null;
   // A donor who covered the card fee pays a bit more than they pledged.
   const sameAmount = (pledged) => [pledged, coverFeeDollars(pledged)].some((a) => Math.abs(a - p.amount) < 0.01);
+  // Already entered by hand (same email, card, amount)? Leave it alone.
+  const typed = t.rows.findIndex((r) => /stripe|card/i.test(String(t.get(r, "Method")))
+    && p.email && String(t.get(r, "Email")).trim().toLowerCase() === p.email.toLowerCase()
+    && Math.abs((Number(String(t.get(r, "Received amount")).replace(/[$,]/g, "")) || 0) - p.amount) < 0.01);
+  if (typed >= 0) return "Already in Money Pledges (row " + (typed + 2) + ")";
   let hit = null, how = "";
   if (p.code) { hit = open.find((x) => String(t.get(x.r, "Pledge code")).toUpperCase() === p.code); how = "pledge code " + p.code; }
   if (!hit && p.email) { hit = newest(open.filter((x) => String(t.get(x.r, "Email")).trim().toLowerCase() === p.email.toLowerCase())); how = "email"; }
